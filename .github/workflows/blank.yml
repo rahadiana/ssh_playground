@@ -32,7 +32,7 @@ jobs:
           sleep 25
           DOMAIN=$(grep -o '[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1)
           echo "DOMAIN=$DOMAIN" >> $GITHUB_ENV
-
+          echo "DOMAIN=$DOMAIN"
       - name: Kirim info login ke Telegram
         run: |
           curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
