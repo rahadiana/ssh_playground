@@ -29,10 +29,32 @@ jobs:
           echo "=== MEMORY ==="
           sysctl hw.memsize
 
+
       - name: Install cloudflared
         run: |
-          brew install cloudflared
+          set -e
+
+          ARCH=$(uname -m)
+
+          if [ "$ARCH" = "arm64" ]; then
+            BINARY="cloudflared-darwin-arm64.tgz"
+          elif [ "$ARCH" = "x86_64" ]; then
+            BINARY="cloudflared-darwin-amd64.tgz"
+          else
+            echo "Unsupported architecture: $ARCH"
+            exit 1
+          fi
+
+          curl -fL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/${BINARY}" \
+            -o /tmp/cloudflared.tgz
+
+          tar -xzf /tmp/cloudflared.tgz -C /tmp
+
+          sudo install /tmp/cloudflared /usr/local/bin/cloudflared
+
           cloudflared --version
+
 
       - name: Configure SSH
         env:
