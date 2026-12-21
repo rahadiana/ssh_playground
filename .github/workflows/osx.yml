@@ -1,5 +1,5 @@
 
-name: SSH Playground macOS Intel
+name: SSH Playground macOS
 
 on:
   workflow_dispatch:
@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   ssh-server:
@@ -18,21 +19,35 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Check macOS runner
+
+      # ==========================================
+      # SYSTEM INFORMATION
+      # ==========================================
+
+      - name: Check macOS Runner
         run: |
           echo "=== SYSTEM ==="
           sw_vers
+
           echo "=== ARCHITECTURE ==="
           uname -m
+
           echo "=== CPU ==="
           sysctl -n machdep.cpu.brand_string || true
+
           echo "=== MEMORY ==="
           sysctl hw.memsize
 
+          echo "=== DISK ==="
+          df -h
+
+      # ==========================================
+      # INSTALL CLOUDFLARED
+      # ==========================================
 
       - name: Install cloudflared
         run: |
-          set -e
+          set -euo pipefail
 
           ARCH=$(uname -m)
 
@@ -55,119 +70,154 @@ jobs:
 
           cloudflared --version
 
+      # ==========================================
+      # GENERATE SSH KEY
+      # ==========================================
 
-      - name: Configure SSH
-        env:
-          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+      - name: Generate SSH Key Automatically
         run: |
           set -euo pipefail
 
-          USERNAME="$(whoami)"
-          USER_HOME="$HOME"
+          USERNAME=$(whoami)
 
-          if [ -z "$SSH_PUBLIC_KEY" ]; then
-            echo "SSH_PUBLIC_KEY secret is empty"
-            exit 1
-          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
 
-          mkdir -p "$USER_HOME/.ssh"
-          chmod 700 "$USER_HOME/.ssh"
+          # Generate unique key for this session
+          ssh-keygen \
+            -t ed25519 \
+            -N "" \
+            -f /tmp/mac-playground-key \
+            -C "github-macos-playground"
 
-          touch "$USER_HOME/.ssh/authorized_keys"
+          # Register public key
+          touch "$HOME/.ssh/authorized_keys"
 
-          grep -qxF "$SSH_PUBLIC_KEY" \
-            "$USER_HOME/.ssh/authorized_keys" || \
-            echo "$SSH_PUBLIC_KEY" >> "$USER_HOME/.ssh/authorized_keys"
+          cat /tmp/mac-playground-key.pub \
+            >> "$HOME/.ssh/authorized_keys"
 
-          chmod 600 "$USER_HOME/.ssh/authorized_keys"
-
-          sudo systemsetup -setremotelogin on
+          chmod 600 "$HOME/.ssh/authorized_keys"
 
           echo "RUNNER_USER=$USERNAME" >> "$GITHUB_ENV"
 
-          echo "SSH server enabled"
-          echo "Username: $USERNAME"
+          echo "SSH key generated successfully"
 
-      - name: Verify SSH server
-        run: |
-          set -e
+      # ==========================================
+      # ENABLE SSH
+      # ==========================================
 
-          for i in $(seq 1 20); do
-            if nc -z 127.0.0.1 22; then
-              echo "SSH server is listening"
-              exit 0
-            fi
-            sleep 2
-          done
-
-          echo "SSH server failed to start"
-          sudo systemsetup -getremotelogin
-          exit 1
-
-      - name: Start Cloudflare Quick Tunnel
+      - name: Enable macOS SSH
         run: |
           set -euo pipefail
 
+          sudo systemsetup -setremotelogin on
+
+          echo "Checking SSH service..."
+
+          for i in $(seq 1 20); do
+            if nc -z 127.0.0.1 22; then
+              echo "SSH service is ready"
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "SSH service failed"
+          sudo systemsetup -getremotelogin
+          exit 1
+
+      # ==========================================
+      # UPLOAD PRIVATE KEY
+      # ==========================================
+
+      - name: Upload SSH Private Key
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-ssh-private-key
+          path: /tmp/mac-playground-key
+          retention-days: 1
+          if-no-files-found: error
+
+      # ==========================================
+      # START CLOUDFLARE TUNNEL
+      # ==========================================
+
+      - name: Start Cloudflare Tunnel
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "CF_TUNNEL_TOKEN is missing"
+            exit 1
+          fi
+
           cloudflared tunnel \
-            --url ssh://localhost:22 \
             --no-autoupdate \
+            run \
+            --token "$CF_TUNNEL_TOKEN" \
             > /tmp/cloudflared.log 2>&1 &
 
           echo $! > /tmp/cloudflared.pid
 
-          DOMAIN=""
+          sleep 10
 
-          for i in $(seq 1 60); do
-            DOMAIN=$(
-              grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-              /tmp/cloudflared.log | head -1 | sed 's|https://||' || true
-            )
-
-            if [ -n "$DOMAIN" ]; then
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [ -z "$DOMAIN" ]; then
-            echo "Cloudflare tunnel failed"
+          if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
             cat /tmp/cloudflared.log
             exit 1
           fi
 
-          echo "DOMAIN=$DOMAIN" >> "$GITHUB_ENV"
+          echo "Cloudflare Tunnel process started"
 
-          echo "Tunnel created: $DOMAIN"
+      # ==========================================
+      # SEND TELEGRAM NOTIFICATION
+      # ==========================================
 
-      - name: Send SSH information to Telegram
+      - name: Send SSH Information to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DOMAIN: ${{ env.DOMAIN }}
           RUNNER_USER: ${{ env.RUNNER_USER }}
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -e
+          set -euo pipefail
 
-          MESSAGE="🖥 macOS Intel SSH Playground
+          MESSAGE="🖥 macOS SSH Playground Ready!
 
-          Host: ${DOMAIN}
-          User: ${RUNNER_USER}
           OS: macOS 15 Intel
-          Architecture: x86_64
-          Authentication: SSH Key
+          Architecture: $(uname -m)
+          CPU: $(sysctl -n machdep.cpu.brand_string)
 
-          Duration: Maksimal 6 jam
+          Host: ${SSH_HOST}
+          User: ${RUNNER_USER}
 
-          Note: Cloudflare Access harus dikonfigurasi untuk koneksi SSH."
+          Authentication: SSH ED25519
+          Private Key: GitHub Actions Artifact
+
+          Download artifact:
+          macos-ssh-private-key
+
+          Workflow:
+          ${RUN_URL}
+
+          Duration: Maksimal 6 jam"
 
           curl -fsS -X POST \
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=${MESSAGE}"
 
-      - name: Keep session alive
+      # ==========================================
+      # KEEP SESSION ALIVE
+      # ==========================================
+
+      - name: Keep Session Alive
         run: |
+          set -euo pipefail
+
           DURATION="${{ github.event.inputs.duration }}"
 
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]]; then
@@ -183,11 +233,15 @@ jobs:
             DURATION=21600
           fi
 
-          echo "Session active for ${DURATION} seconds"
+          echo "Session duration: ${DURATION} seconds"
 
           sleep "$DURATION"
 
-      - name: Notify session ended
+      # ==========================================
+      # NOTIFY SESSION END
+      # ==========================================
+
+      - name: Notify Session Ended
         if: always()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -196,15 +250,24 @@ jobs:
           curl -fsS -X POST \
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-            --data-urlencode "text=⛔ macOS Intel SSH Playground sudah berakhir." \
+            --data-urlencode "text=⛔ macOS SSH Playground session ended." \
             || true
+
+      # ==========================================
+      # CLEANUP
+      # ==========================================
 
       - name: Cleanup
         if: always()
         run: |
+          echo "Cleaning up..."
+
           if [ -f /tmp/cloudflared.pid ]; then
             kill "$(cat /tmp/cloudflared.pid)" 2>/dev/null || true
           fi
+
+          rm -f /tmp/mac-playground-key
+          rm -f /tmp/mac-playground-key.pub
 
           sudo systemsetup -setremotelogin off || true
 
