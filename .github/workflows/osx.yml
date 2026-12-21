@@ -143,33 +143,40 @@ jobs:
       # START CLOUDFLARE TUNNEL
       # ==========================================
 
-      - name: Start Cloudflare Tunnel
-        env:
-          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+
+      - name: Start Cloudflare Quick Tunnel
         run: |
           set -euo pipefail
 
-          if [ -z "$CF_TUNNEL_TOKEN" ]; then
-            echo "CF_TUNNEL_TOKEN is missing"
-            exit 1
-          fi
-
           cloudflared tunnel \
+            --url ssh://localhost:22 \
             --no-autoupdate \
-            run \
-            --token "$CF_TUNNEL_TOKEN" \
             > /tmp/cloudflared.log 2>&1 &
 
           echo $! > /tmp/cloudflared.pid
 
-          sleep 10
+          DOMAIN=""
 
-          if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
+          for i in $(seq 1 60); do
+            DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+              /tmp/cloudflared.log | head -1 | sed 's|https://||' || true)
+
+            if [ -n "$DOMAIN" ]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$DOMAIN" ]; then
+            echo "Tunnel failed:"
             cat /tmp/cloudflared.log
             exit 1
           fi
 
-          echo "Cloudflare Tunnel process started"
+          echo "DOMAIN=$DOMAIN" >> "$GITHUB_ENV"
+
+          echo "Quick Tunnel ready: $DOMAIN"
 
       # ==========================================
       # SEND TELEGRAM NOTIFICATION
