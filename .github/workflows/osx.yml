@@ -20,59 +20,110 @@ jobs:
           brew install cloudflared
 
       - name: Configure SSH
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
         run: |
-          # Aktifkan SSH server bawaan macOS
+          set -e
+
+          USERNAME=$(whoami)
+          USER_HOME=$(eval echo "~$USERNAME")
+
+          mkdir -p "$USER_HOME/.ssh"
+          chmod 700 "$USER_HOME/.ssh"
+
+          echo "$SSH_PUBLIC_KEY" >> "$USER_HOME/.ssh/authorized_keys"
+          chmod 600 "$USER_HOME/.ssh/authorized_keys"
+
           sudo systemsetup -setremotelogin on
 
-          # Buat user khusus jika diperlukan
-          # Runner macOS sudah memiliki user aktif.
-          USERNAME=$(whoami)
+          echo "RUNNER_USER=$USERNAME" >> "$GITHUB_ENV"
 
-          echo "RUNNER_USER=$USERNAME" >> $GITHUB_ENV
-
-          # Set password user runner
-          sudo dscl . -passwd /Users/$USERNAME '${{ secrets.SSH_PASSWORD }}'
+          echo "SSH server configured."
+          echo "User: $USERNAME"
 
       - name: Start Cloudflare Tunnel
         run: |
+          set -e
+
           cloudflared tunnel \
             --url ssh://localhost:22 \
             --no-autoupdate \
             > /tmp/cf.log 2>&1 &
 
-          sleep 30
+          echo $! > /tmp/cloudflared.pid
 
-          DOMAIN=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+          DOMAIN=""
+
+          for i in $(seq 1 60); do
+            DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 | sed 's|https://||' || true)
+
+            if [ -n "$DOMAIN" ]; then
+              break
+            fi
+
+            sleep 2
+          done
 
           if [ -z "$DOMAIN" ]; then
             cat /tmp/cf.log
             exit 1
           fi
 
-          echo "DOMAIN=$DOMAIN" >> $GITHUB_ENV
-          echo "DOMAIN=$DOMAIN"
+          echo "DOMAIN=$DOMAIN" >> "$GITHUB_ENV"
 
-      - name: Send SSH info to Telegram
+          echo "Cloudflare Tunnel: $DOMAIN"
+
+      - name: Send connection info to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DOMAIN: ${{ env.DOMAIN }}
+          RUNNER_USER: ${{ env.RUNNER_USER }}
         run: |
-          curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
-            -d parse_mode="HTML" \
+          curl -fsS -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
             --data-urlencode "text=🖥 <b>macOS SSH Playground Ready!</b>
 
-          <b>Host:</b> <code>${{ env.DOMAIN }}</code>
-          <b>User:</b> <code>${{ env.RUNNER_USER }}</code>
+          <b>Host:</b> <code>${DOMAIN}</code>
+          <b>User:</b> <code>${RUNNER_USER}</code>
+          <b>Authentication:</b> SSH Private Key
 
-          ⏳ Aktif maksimal 6 jam"
+          ⏳ Durasi maksimal 6 jam"
 
       - name: Keep session alive
         run: |
-          sleep ${{ github.event.inputs.duration }}
+          DURATION=${{ github.event.inputs.duration }}
+
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]]; then
+            echo "Invalid duration"
+            exit 1
+          fi
+
+          if [ "$DURATION" -gt 21600 ]; then
+            DURATION=21600
+          fi
+
+          sleep "$DURATION"
 
       - name: Notify session ended
         if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
-            -d text="⛔ macOS SSH Playground sudah berakhir."
+          curl -fsS -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=⛔ macOS SSH Playground sudah berakhir." \
+            || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -f /tmp/cloudflared.pid ]; then
+            kill "$(cat /tmp/cloudflared.pid)" 2>/dev/null || true
+          fi
+
+          sudo systemsetup -setremotelogin off || true
