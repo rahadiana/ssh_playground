@@ -1,0 +1,78 @@
+
+name: SSH Playground macOS via secret
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Durasi sesi (detik, maks 21600)'
+        required: false
+        default: '21600'
+
+jobs:
+  ssh-server:
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install cloudflared
+        run: |
+          brew install cloudflared
+
+      - name: Configure SSH
+        run: |
+          # Aktifkan SSH server bawaan macOS
+          sudo systemsetup -setremotelogin on
+
+          # Buat user khusus jika diperlukan
+          # Runner macOS sudah memiliki user aktif.
+          USERNAME=$(whoami)
+
+          echo "RUNNER_USER=$USERNAME" >> $GITHUB_ENV
+
+          # Set password user runner
+          sudo dscl . -passwd /Users/$USERNAME '${{ secrets.SSH_PASSWORD }}'
+
+      - name: Start Cloudflare Tunnel
+        run: |
+          cloudflared tunnel \
+            --url ssh://localhost:22 \
+            --no-autoupdate \
+            > /tmp/cf.log 2>&1 &
+
+          sleep 30
+
+          DOMAIN=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+
+          if [ -z "$DOMAIN" ]; then
+            cat /tmp/cf.log
+            exit 1
+          fi
+
+          echo "DOMAIN=$DOMAIN" >> $GITHUB_ENV
+          echo "DOMAIN=$DOMAIN"
+
+      - name: Send SSH info to Telegram
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d parse_mode="HTML" \
+            --data-urlencode "text=🖥 <b>macOS SSH Playground Ready!</b>
+
+          <b>Host:</b> <code>${{ env.DOMAIN }}</code>
+          <b>User:</b> <code>${{ env.RUNNER_USER }}</code>
+
+          ⏳ Aktif maksimal 6 jam"
+
+      - name: Keep session alive
+        run: |
+          sleep ${{ github.event.inputs.duration }}
+
+      - name: Notify session ended
+        if: always()
+        run: |
+          curl -s -X POST \
+            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d text="⛔ macOS SSH Playground sudah berakhir."
