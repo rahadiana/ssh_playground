@@ -28,8 +28,9 @@ jobs:
 
       - name: Buka tunnel
         run: |
-          ./cloudflared tunnel --url ssh://localhost:22 --no-autoupdate \
-            > /tmp/cf.log 2>&1 &
+          ./cloudflared tunnel --protocol http2 \
+          --url ssh://localhost:22 \
+          --no-autoupdate > /tmp/cf.log 2>&1 &
 
           CF_PID=$!
           sleep 15
