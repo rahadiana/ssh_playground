@@ -28,10 +28,31 @@ jobs:
 
       - name: Buka tunnel
         run: |
-          ./cloudflared tunnel --url ssh://localhost:22 --no-autoupdate > /tmp/cf.log 2>&1 &
-          sleep 30
-          DOMAIN=$(grep -o '[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1)
-          echo "DOMAIN=$DOMAIN" >> $GITHUB_ENV
+          ./cloudflared tunnel --url ssh://localhost:22 --no-autoupdate \
+            > /tmp/cf.log 2>&1 &
+
+          CF_PID=$!
+          sleep 15
+
+          echo "=== CLOUDFLARED LOG ==="
+          cat /tmp/cf.log
+
+          echo "=== PROCESS STATUS ==="
+          if kill -0 "$CF_PID" 2>/dev/null; then
+            echo "Cloudflared process is running"
+          else
+            echo "ERROR: Cloudflared process exited"
+            exit 1
+          fi
+
+          DOMAIN=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+
+          if [ -z "$DOMAIN" ]; then
+            echo "ERROR: No tunnel hostname found"
+            exit 1
+          fi
+
+          echo "DOMAIN=$DOMAIN" >> "$GITHUB_ENV"
           echo "DOMAIN=$DOMAIN"
       - name: Kirim info login ke Telegram
         run: |
